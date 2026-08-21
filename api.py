@@ -1,12 +1,23 @@
-from fastapi import FastAPI, HTTPException
+import traceback
+
+from fastapi import (
+    FastAPI,
+    HTTPException
+)
+
 from pydantic import BaseModel
 
-from rag_service import ask_medical_assistant
+
+from agent_service import (
+    run_medical_agent
+)
+
 
 from guardrails import (
     check_input_guardrails,
     check_output_guardrails
 )
+
 
 from hitl import (
     create_approval_request,
@@ -16,23 +27,27 @@ from hitl import (
 )
 
 
-# ---------------------------------------------------------
-# FastAPI
-# ---------------------------------------------------------
+# =========================================================
+# FASTAPI
+# =========================================================
 
 app = FastAPI(
+
     title="Medical AI Assistant API",
+
     description=(
         "Medical Agentic RAG with "
-        "Guardrails and Human-in-the-Loop"
+        "Guardrails, HITL and MCP"
     ),
-    version="2.0.0"
+
+    version="3.0.0"
+
 )
 
 
-# ---------------------------------------------------------
-# Request model
-# ---------------------------------------------------------
+# =========================================================
+# REQUEST MODELS
+# =========================================================
 
 class QuestionRequest(BaseModel):
 
@@ -44,35 +59,40 @@ class ApprovalRequest(BaseModel):
     approval_id: str
 
 
-# ---------------------------------------------------------
-# Root
-# ---------------------------------------------------------
+# =========================================================
+# ROOT
+# =========================================================
 
 @app.get("/")
 def root():
 
     return {
 
-        "status": "running",
+        "status":
+            "running",
 
         "message": (
+
             "Medical AI Assistant "
-            "with Guardrails and HITL"
+
+            "with Guardrails, HITL and MCP"
+
         )
 
     }
 
 
-# ---------------------------------------------------------
-# Health
-# ---------------------------------------------------------
+# =========================================================
+# HEALTH
+# =========================================================
 
 @app.get("/health")
 def health():
 
     return {
 
-        "status": "healthy"
+        "status":
+            "healthy"
 
     }
 
@@ -82,101 +102,201 @@ def health():
 # =========================================================
 
 @app.post("/ask")
-def ask_question(
-    request: QuestionRequest
+async def ask_question(
+
+    request:
+        QuestionRequest
+
 ):
 
-    question = request.question.strip()
+    question = (
 
+        request.question.strip()
 
-    # -----------------------------------------------------
-    # INPUT GUARDRAIL
-    # -----------------------------------------------------
-
-    guardrail = check_input_guardrails(
-        question
     )
 
 
-    # -----------------------------------------------------
+    if not question:
+
+        raise HTTPException(
+
+            status_code=400,
+
+            detail=(
+                "Question cannot be empty."
+            )
+
+        )
+
+
+    # =====================================================
+    # INPUT GUARDRAIL
+    # =====================================================
+
+    guardrail = (
+
+        check_input_guardrails(
+
+            question
+
+        )
+
+    )
+
+
+    # =====================================================
     # BLOCK
-    # -----------------------------------------------------
+    # =====================================================
 
     if not guardrail.allowed:
 
         return {
 
-            "status": "BLOCKED",
+            "status":
+                "BLOCKED",
 
             "answer": (
-                "I cannot process this request."
+
+                "I cannot process "
+
+                "this request."
+
             ),
 
-            "reason": guardrail.reason,
+            "reason":
+                guardrail.reason,
 
-            "sources": []
+            "sources":
+                []
 
         }
 
 
-    # -----------------------------------------------------
+    # =====================================================
     # HUMAN-IN-THE-LOOP
-    # -----------------------------------------------------
+    # =====================================================
 
     if guardrail.requires_human:
 
-        approval = create_approval_request(
+        approval = (
 
-            question=question,
+            create_approval_request(
 
-            reason=guardrail.reason
+                question=
+                    question,
+
+                reason=
+                    guardrail.reason
+
+            )
 
         )
 
 
         return {
 
-            "status": "HUMAN_REVIEW",
+            "status":
+                "HUMAN_REVIEW",
 
-            "approval_id": (
-                approval["approval_id"]
-            ),
+            "approval_id":
+
+                approval[
+                    "approval_id"
+                ],
 
             "answer": (
+
                 "This request requires "
-                "human review before processing."
+
+                "human review before "
+
+                "processing."
+
             ),
 
-            "reason": guardrail.reason,
+            "message": (
 
-            "sources": []
+                "This request requires "
+
+                "human review before "
+
+                "processing."
+
+            ),
+
+            "reason":
+                guardrail.reason,
+
+            "sources":
+                []
 
         }
 
 
-    # -----------------------------------------------------
-    # NORMAL RAG
-    # -----------------------------------------------------
+    # =====================================================
+    # AGENT + MCP
+    # =====================================================
 
     try:
 
-        result = ask_medical_assistant(
-            question
+        print()
+        print(
+            "=" * 80
+        )
+
+        print(
+            "STARTING MEDICAL AGENT"
+        )
+
+        print(
+            "=" * 80
+        )
+
+        print(
+            f"Question: {question}"
         )
 
 
-        answer = result.get(
-            "answer",
-            ""
+        # =================================================
+        # ASYNC AGENT
+        # =================================================
+
+        result = (
+
+            await run_medical_agent(
+
+                question
+
+            )
+
         )
 
 
-        # -------------------------------------------------
+        answer = (
+
+            result.get(
+
+                "answer",
+
+                ""
+
+            )
+
+        )
+
+
+        # =================================================
         # OUTPUT GUARDRAIL
-        # -------------------------------------------------
+        # =================================================
 
         output_guardrail = (
-            check_output_guardrails(answer)
+
+            check_output_guardrails(
+
+                answer
+
+            )
+
         )
 
 
@@ -184,42 +304,153 @@ def ask_question(
 
             return {
 
-                "status": "OUTPUT_BLOCKED",
+                "status":
+                    "OUTPUT_BLOCKED",
 
                 "answer": (
-                    "The generated response "
-                    "could not pass the safety check."
+
+                    "The generated "
+
+                    "response could not "
+
+                    "pass the safety check."
+
                 ),
 
-                "reason": (
-                    output_guardrail.reason
-                ),
+                "reason":
+                    output_guardrail.reason,
 
-                "sources": []
+                "sources":
+                    []
 
             }
 
 
+        # =================================================
+        # SUCCESS
+        # =================================================
+
         return {
 
-            "status": "COMPLETED",
+            "status":
+                "COMPLETED",
 
-            "answer": answer,
+            "answer":
+                answer,
 
-            "sources": result.get(
-                "sources",
-                []
-            )
+            "sources":
+
+                result.get(
+
+                    "sources",
+
+                    []
+
+                )
 
         }
 
 
     except Exception as error:
 
+        print()
         print(
-            "RAG ERROR:",
-            error
+            "=" * 80
         )
+
+        print(
+            "AGENT / MCP ERROR"
+        )
+
+        print(
+            "=" * 80
+        )
+
+        print(
+            f"Exception type: "
+            f"{type(error)}"
+        )
+
+        print(
+            f"Exception: "
+            f"{repr(error)}"
+        )
+
+        print()
+        print(
+            "FULL TRACEBACK:"
+        )
+
+        print(
+            "=" * 80
+        )
+
+
+        traceback.print_exc()
+
+
+        # =================================================
+        # EXCEPTION GROUP
+        # =================================================
+
+        if isinstance(
+
+            error,
+
+            ExceptionGroup
+
+        ):
+
+            print()
+            print(
+                "=" * 80
+            )
+
+            print(
+                "EXCEPTION GROUP DETAILS"
+            )
+
+            print(
+                "=" * 80
+            )
+
+
+            for index, sub_error in enumerate(
+
+                error.exceptions,
+
+                start=1
+
+            ):
+
+                print()
+
+                print(
+                    f"SUB-EXCEPTION {index}"
+                )
+
+                print(
+                    "-" * 60
+                )
+
+                print(
+                    f"Type: "
+                    f"{type(sub_error)}"
+                )
+
+                print(
+                    f"Error: "
+                    f"{repr(sub_error)}"
+                )
+
+                print()
+
+                traceback.print_exception(
+
+                    sub_error
+
+                )
+
 
         raise HTTPException(
 
@@ -231,16 +462,27 @@ def ask_question(
 
 
 # =========================================================
-# HUMAN APPROVAL
+# GET APPROVAL
 # =========================================================
 
-@app.get("/approval/{approval_id}")
+@app.get(
+    "/approval/{approval_id}"
+)
 def get_approval(
-    approval_id: str
+
+    approval_id:
+        str
+
 ):
 
-    request = get_approval_request(
-        approval_id
+    request = (
+
+        get_approval_request(
+
+            approval_id
+
+        )
+
     )
 
 
@@ -250,7 +492,13 @@ def get_approval(
 
             status_code=404,
 
-            detail="Approval request not found."
+            detail=(
+
+                "Approval request "
+
+                "not found."
+
+            )
 
         )
 
@@ -262,13 +510,24 @@ def get_approval(
 # APPROVE
 # =========================================================
 
-@app.post("/approval/approve")
-def approve(
-    request: ApprovalRequest
+@app.post(
+    "/approval/approve"
+)
+async def approve(
+
+    request:
+        ApprovalRequest
+
 ):
 
-    approval = approve_request(
-        request.approval_id
+    approval = (
+
+        approve_request(
+
+            request.approval_id
+
+        )
+
     )
 
 
@@ -278,38 +537,88 @@ def approve(
 
             status_code=404,
 
-            detail="Approval request not found."
+            detail=(
+
+                "Approval request "
+
+                "not found."
+
+            )
 
         )
 
-
-    # -----------------------------------------------------
-    # IMPORTANT
-    #
-    # Human approved the request.
-    # We can now execute the controlled operation.
-    #
-    # For this POC we use the medical-document RAG.
-    # We do NOT automatically prescribe medication.
-    # -----------------------------------------------------
 
     try:
 
-        result = ask_medical_assistant(
+        print()
+        print(
+            "=" * 80
+        )
 
-            approval["question"]
+        print(
+            "HUMAN APPROVED REQUEST"
+        )
+
+        print(
+            "=" * 80
+        )
+
+        print(
+            f"Question: "
+            f"{approval['question']}"
+        )
+
+
+        # =================================================
+        # HUMAN APPROVED
+        #
+        # HITL
+        #   ↓
+        # Agent
+        #   ↓
+        # MCP
+        #   ↓
+        # RAG
+        # =================================================
+
+        result = (
+
+            await run_medical_agent(
+
+                approval[
+                    "question"
+                ]
+
+            )
 
         )
 
 
-        answer = result.get(
-            "answer",
-            ""
+        answer = (
+
+            result.get(
+
+                "answer",
+
+                ""
+
+            )
+
         )
 
+
+        # =================================================
+        # OUTPUT GUARDRAIL
+        # =================================================
 
         output_guardrail = (
-            check_output_guardrails(answer)
+
+            check_output_guardrails(
+
+                answer
+
+            )
+
         )
 
 
@@ -317,37 +626,131 @@ def approve(
 
             return {
 
-                "status": "OUTPUT_BLOCKED",
+                "status":
+                    "OUTPUT_BLOCKED",
 
                 "answer": (
-                    "The response failed "
-                    "the output safety check."
+
+                    "The response "
+
+                    "failed the output "
+
+                    "safety check."
+
                 ),
 
-                "reason": (
-                    output_guardrail.reason
-                ),
+                "reason":
+                    output_guardrail.reason,
 
-                "sources": []
+                "sources":
+                    []
 
             }
 
 
+        # =================================================
+        # SUCCESS
+        # =================================================
+
         return {
 
-            "status": "APPROVED_AND_COMPLETED",
+            "status":
+                "APPROVED_AND_COMPLETED",
 
-            "answer": answer,
+            "answer":
+                answer,
 
-            "sources": result.get(
-                "sources",
-                []
-            )
+            "message":
+                "Request approved and processed.",
+
+            "sources":
+
+                result.get(
+
+                    "sources",
+
+                    []
+
+                )
 
         }
 
 
     except Exception as error:
+
+        print()
+        print(
+            "=" * 80
+        )
+
+        print(
+            "HITL APPROVAL / "
+            "AGENT / MCP ERROR"
+        )
+
+        print(
+            "=" * 80
+        )
+
+        print(
+            f"Exception type: "
+            f"{type(error)}"
+        )
+
+        print(
+            f"Exception: "
+            f"{repr(error)}"
+        )
+
+        print()
+
+        traceback.print_exc()
+
+
+        if isinstance(
+
+            error,
+
+            ExceptionGroup
+
+        ):
+
+            print()
+            print(
+                "EXCEPTION GROUP DETAILS"
+            )
+
+
+            for index, sub_error in enumerate(
+
+                error.exceptions,
+
+                start=1
+
+            ):
+
+                print()
+
+                print(
+                    f"SUB-EXCEPTION {index}"
+                )
+
+                print(
+                    f"Type: "
+                    f"{type(sub_error)}"
+                )
+
+                print(
+                    f"Error: "
+                    f"{repr(sub_error)}"
+                )
+
+                traceback.print_exception(
+
+                    sub_error
+
+                )
+
 
         raise HTTPException(
 
@@ -362,13 +765,24 @@ def approve(
 # REJECT
 # =========================================================
 
-@app.post("/approval/reject")
+@app.post(
+    "/approval/reject"
+)
 def reject(
-    request: ApprovalRequest
+
+    request:
+        ApprovalRequest
+
 ):
 
-    approval = reject_request(
-        request.approval_id
+    approval = (
+
+        reject_request(
+
+            request.approval_id
+
+        )
+
     )
 
 
@@ -378,18 +792,43 @@ def reject(
 
             status_code=404,
 
-            detail="Approval request not found."
+            detail=(
+
+                "Approval request "
+
+                "not found."
+
+            )
 
         )
 
 
     return {
 
-        "status": "REJECTED",
+        "status":
+            "REJECTED",
 
         "answer": (
-            "The request was not approved "
-            "for processing."
-        )
+
+            "The request was "
+
+            "rejected by the "
+
+            "human reviewer."
+
+        ),
+
+        "message": (
+
+            "The request was "
+
+            "rejected by the "
+
+            "human reviewer."
+
+        ),
+
+        "sources":
+            []
 
     }

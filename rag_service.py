@@ -440,6 +440,44 @@ def search_medical_documents(query: str):
     }
 
 
+def search_medical_documents(query: str):
+
+    result = retrieve_medical_context(query)
+
+    contexts = result["contexts"]
+    sources = result["sources"]
+
+    if not contexts:
+
+        return {
+            "found": False,
+            "context": "",
+            "sources": []
+        }
+
+    clean_sources = []
+
+    for source in sources:
+
+        clean_sources.append(
+            {
+                "file_name":
+                    source["file_name"],
+
+                "similarity":
+                    source["similarity"]
+            }
+        )
+
+    return {
+        "found": True,
+        "context":
+            build_context(contexts),
+        "sources":
+            clean_sources
+    }
+
+
 # ============================================================
 # LOCAL TEST
 # ============================================================

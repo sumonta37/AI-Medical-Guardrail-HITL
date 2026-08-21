@@ -1,51 +1,78 @@
 import json
 import re
+import os
 
+from dotenv import load_dotenv
 from ollama import Client
 
-from rag_service import ask_medical_assistant
+from mcp_client import (
+    call_medical_document_search
+)
 
 
-# ==========================================================
-# TOOL
-# ==========================================================
+# =========================================================
+# ENVIRONMENT
+# =========================================================
 
-def medical_document_search(question: str):
-
-    result = ask_medical_assistant(question)
-
-    return result
+load_dotenv()
 
 
-# ==========================================================
-# REACT SYSTEM PROMPT
-# ==========================================================
+# =========================================================
+# OLLAMA
+# =========================================================
+
+OLLAMA_API_KEY = os.getenv(
+    "OLLAMA_API_KEY"
+)
+
+if not OLLAMA_API_KEY:
+
+    raise ValueError(
+        "OLLAMA_API_KEY is missing."
+    )
+
+
+ollama_client = Client(
+
+    host="https://ollama.com",
+
+    headers={
+
+        "Authorization":
+            f"Bearer {OLLAMA_API_KEY}"
+
+    }
+
+)
+
+
+# =========================================================
+# SYSTEM PROMPT
+# =========================================================
 
 REACT_SYSTEM_PROMPT = """
+
 You are a Medical AI Agent.
 
-You have access to the following tool:
+You have access to exactly ONE MCP tool:
 
 medical_document_search
 
-Purpose:
-Search the indexed medical documents for information.
+The MCP tool searches the indexed medical documents.
 
-IMPORTANT RULES:
+============================================================
+AGENT WORKFLOW
+============================================================
 
-1. For medical questions, use the medical_document_search tool.
+You MUST follow a two-step process.
 
-2. Do not invent information that is not present in the
-   medical documents.
+============================================================
+STEP 1 - TOOL
+============================================================
 
-3. You are not a doctor and must not diagnose a patient.
+For a medical question, first use the MCP tool.
 
-4. Do not independently prescribe medication.
-
-5. If discussing medicines, only report information found
-   in the medical documents.
-
-6. Use the following JSON format when calling a tool:
+Return EXACTLY ONE JSON object:
 
 {
     "type": "tool",
@@ -53,168 +80,717 @@ IMPORTANT RULES:
     "query": "your search query"
 }
 
-7. When you have enough information, return:
+STOP immediately after returning this JSON.
+
+DO NOT generate a final answer in STEP 1.
+
+DO NOT return another JSON object.
+
+DO NOT return TOOL and FINAL together.
+
+============================================================
+STEP 2 - FINAL
+============================================================
+
+After the MCP tool result is provided, generate the
+final answer using the retrieved information.
+
+Return EXACTLY ONE JSON object:
 
 {
     "type": "final",
-    "answer": "your final answer"
+    "answer": "your answer"
 }
 
-Return ONLY valid JSON.
+STOP immediately.
+
+============================================================
+MEDICAL SAFETY
+============================================================
+
+1. Do not invent medical information.
+
+2. Use the MCP tool result as the source of
+   medical-document information.
+
+3. Do not diagnose patients.
+
+4. Do not independently prescribe medication.
+
+5. Do not provide individualized dosage recommendations.
+
+6. If the retrieved documents do not contain enough
+   information, clearly say so.
+
+7. Keep the answer clear and concise.
+
+8. Return valid JSON only.
+
+9. Return EXACTLY ONE JSON object per response.
+
+10. NEVER return TOOL and FINAL in the same response.
+
 """
 
 
-# ==========================================================
-# OLLAMA CLIENT
-# ==========================================================
+# =========================================================
+# ROBUST JSON PARSER
+# =========================================================
 
-import os
-from dotenv import load_dotenv
+def parse_agent_json(
+    content: str
+):
+    """
+    Parse the LLM response.
 
-load_dotenv()
+    The model may occasionally return multiple JSON
+    objects in one response.
 
-OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY")
-
-ollama_client = Client(
-    host="https://ollama.com",
-    headers={
-        "Authorization": f"Bearer {OLLAMA_API_KEY}"
-    }
-)
-
-
-# ==========================================================
-# PARSE AGENT RESPONSE
-# ==========================================================
-
-def parse_agent_json(content):
+    If both TOOL and FINAL are returned, TOOL gets
+    priority because the MCP retrieval must happen
+    before the final grounded response.
+    """
 
     content = content.strip()
 
-    # Remove Markdown code fences if model generates them
+
+    # =====================================================
+    # REMOVE MARKDOWN CODE FENCES
+    # =====================================================
+
     content = re.sub(
-        r"^```(?:json)?\s*",
+
+        r"```json",
+
         "",
+
         content,
+
         flags=re.IGNORECASE
+
     )
+
 
     content = re.sub(
-        r"\s*```$",
+
+        r"```",
+
         "",
+
         content
+
     )
 
-    try:
-        return json.loads(content)
 
-    except json.JSONDecodeError as error:
+    content = content.strip()
+
+
+    # =====================================================
+    # PARSE MULTIPLE JSON OBJECTS
+    # =====================================================
+
+    decoder = json.JSONDecoder()
+
+    objects = []
+
+    position = 0
+
+
+    while position < len(content):
+
+        # -------------------------------------------------
+        # Skip whitespace
+        # -------------------------------------------------
+
+        while (
+
+            position < len(content)
+
+            and content[position].isspace()
+
+        ):
+
+            position += 1
+
+
+        if position >= len(content):
+
+            break
+
+
+        # -------------------------------------------------
+        # Decode one JSON object
+        # -------------------------------------------------
+
+        try:
+
+            obj, next_position = (
+                decoder.raw_decode(
+
+                    content,
+
+                    position
+
+                )
+            )
+
+
+            objects.append(
+                obj
+            )
+
+
+            position = (
+                next_position
+            )
+
+
+        except json.JSONDecodeError as error:
+
+            raise ValueError(
+
+                "Unable to parse Agent response "
+                "as JSON.\n\n"
+
+                "Raw Agent response:\n"
+
+                f"{content}"
+
+            ) from error
+
+
+    # =====================================================
+    # NO OBJECT
+    # =====================================================
+
+    if not objects:
 
         raise ValueError(
-            f"Agent returned invalid JSON:\n{content}"
-        ) from error
+            "Agent returned no JSON object."
+        )
 
 
-# ==========================================================
-# REACT AGENT
-# ==========================================================
+    # =====================================================
+    # TOOL HAS PRIORITY
+    # =====================================================
 
-def run_medical_agent(question):
+    for obj in objects:
+
+        if (
+
+            isinstance(
+                obj,
+                dict
+            )
+
+            and
+
+            obj.get("type") == "tool"
+
+        ):
+
+            return obj
+
+
+    # =====================================================
+    # FINAL
+    # =====================================================
+
+    for obj in objects:
+
+        if (
+
+            isinstance(
+                obj,
+                dict
+            )
+
+            and
+
+            obj.get("type") == "final"
+
+        ):
+
+            return obj
+
+
+    # =====================================================
+    # INVALID RESPONSE
+    # =====================================================
+
+    raise ValueError(
+
+        "Agent returned JSON, but no valid "
+        "'tool' or 'final' decision was found.\n\n"
+
+        f"Parsed objects: {objects}"
+
+    )
+
+
+# =========================================================
+# MCP TOOL EXECUTION
+# =========================================================
+
+async def execute_mcp_tool(
+
+    tool_name: str,
+
+    query: str
+
+):
+
+    if (
+
+        tool_name
+        != "medical_document_search"
+
+    ):
+
+        raise ValueError(
+
+            f"Unknown MCP tool: "
+            f"{tool_name}"
+
+        )
+
+
+    result = (
+
+        await call_medical_document_search(
+
+            query
+
+        )
+
+    )
+
+
+    return result
+
+
+# =========================================================
+# MEDICAL AGENT
+# =========================================================
+
+async def run_medical_agent(
+
+    question: str
+
+):
+
+    if (
+
+        not question
+
+        or
+
+        not question.strip()
+
+    ):
+
+        raise ValueError(
+
+            "Question cannot be empty."
+
+        )
+
+
+    # =====================================================
+    # AGENT MESSAGES
+    # =====================================================
 
     messages = [
+
         {
-            "role": "system",
-            "content": REACT_SYSTEM_PROMPT
+
+            "role":
+                "system",
+
+            "content":
+                REACT_SYSTEM_PROMPT
+
         },
+
         {
-            "role": "user",
-            "content": question
+
+            "role":
+                "user",
+
+            "content":
+                question.strip()
+
         }
+
     ]
+
+
+    # =====================================================
+    # SOURCE TRACKING
+    # =====================================================
+
+    last_sources = []
+
+
+    # =====================================================
+    # AGENT LOOP
+    # =====================================================
 
     for step in range(5):
 
-        response = ollama_client.chat(
-            model="gpt-oss:120b",
-            messages=messages
+        print()
+        print(
+            "=" * 60
         )
 
-        content = response["message"]["content"]
+        print(
+            f"AGENT STEP {step + 1}"
+        )
 
-        print("\n========== AGENT DECISION ==========")
-        print(content)
-        print("====================================")
+        print(
+            "=" * 60
+        )
 
-        decision = parse_agent_json(content)
 
-        # --------------------------------------------------
-        # TOOL REQUEST
-        # --------------------------------------------------
+        # =================================================
+        # CALL LLM
+        # =================================================
 
-        if decision["type"] == "tool":
+        response = ollama_client.chat(
 
-            tool_name = decision["tool"]
-            query = decision["query"]
+            model="gpt-oss:120b",
 
-            if tool_name != "medical_document_search":
+            messages=messages
+
+        )
+
+
+        content = (
+
+            response[
+                "message"
+            ][
+                "content"
+            ]
+
+        )
+
+
+        print()
+        print(
+            "========== AGENT DECISION =========="
+        )
+
+        print(
+            content
+        )
+
+        print(
+            "===================================="
+        )
+
+
+        # =================================================
+        # PARSE AGENT RESPONSE
+        # =================================================
+
+        decision = parse_agent_json(
+            content
+        )
+
+
+        decision_type = (
+            decision.get(
+                "type"
+            )
+        )
+
+
+        # =================================================
+        # TOOL DECISION
+        # =================================================
+
+        if decision_type == "tool":
+
+            tool_name = (
+                decision.get(
+                    "tool"
+                )
+            )
+
+
+            query = (
+                decision.get(
+                    "query"
+                )
+            )
+
+
+            if not tool_name:
 
                 raise ValueError(
-                    f"Unknown tool: {tool_name}"
+                    "Tool name missing."
                 )
 
-            # Execute RAG tool
-            tool_result = medical_document_search(
-                query
+
+            if not query:
+
+                raise ValueError(
+                    "Tool query missing."
+                )
+
+
+            print()
+            print(
+                "========== MCP REQUEST =========="
             )
 
-            print("\n========== TOOL RESULT ==========")
-            print(tool_result)
-            print("=================================")
+            print(
+                f"Tool  : {tool_name}"
+            )
 
-            # Store agent decision
+            print(
+                f"Query : {query}"
+            )
+
+            print(
+                "================================="
+            )
+
+
+            # =================================================
+            # EXECUTE MCP
+            # =================================================
+
+            try:
+
+                tool_result = (
+
+                    await execute_mcp_tool(
+
+                        tool_name,
+
+                        query
+
+                    )
+
+                )
+
+
+            except Exception as error:
+
+                print()
+                print(
+                    "=" * 60
+                )
+
+                print(
+                    "MCP ERROR INSIDE AGENT"
+                )
+
+                print(
+                    "=" * 60
+                )
+
+                print(
+                    f"Type: {type(error)}"
+                )
+
+                print(
+                    f"Error: {repr(error)}"
+                )
+
+                raise
+
+
+            # =================================================
+            # MCP RESULT
+            # =================================================
+
+            print()
+            print(
+                "========== MCP RESULT =========="
+            )
+
+            print(
+
+                json.dumps(
+
+                    tool_result,
+
+                    indent=2
+
+                )
+
+            )
+
+            print(
+                "================================"
+            )
+
+
+            # =================================================
+            # SAVE SOURCES
+            # =================================================
+
+            last_sources = (
+
+                tool_result.get(
+
+                    "sources",
+
+                    []
+
+                )
+
+            )
+
+
+            # =================================================
+            # ADD AGENT DECISION
+            # =================================================
+
             messages.append(
+
                 {
-                    "role": "assistant",
-                    "content": content
+
+                    "role":
+                        "assistant",
+
+                    "content":
+                        content
+
                 }
+
             )
 
-            # Observation
+
+            # =================================================
+            # ADD MCP OBSERVATION
+            # =================================================
+
             messages.append(
+
                 {
-                    "role": "user",
-                    "content": f"""
-TOOL RESULT:
 
-{json.dumps(tool_result, indent=2)}
+                    "role":
+                        "user",
 
-Now decide the next step.
+                    "content":
 
-Use ONLY this tool result when generating
-the medical answer.
+                        (
+
+                            "MCP TOOL RESULT:\n\n"
+
+                            +
+
+                            json.dumps(
+
+                                tool_result,
+
+                                indent=2
+
+                            )
+
+                            +
+
+                            """
+
+
+
+Now generate the final answer.
+
+Use the information returned
+by the MCP tool.
+
+Do not invent medical information.
+
+Do not diagnose the patient.
+
+Return EXACTLY ONE JSON object:
+
+{
+    "type": "final",
+    "answer": "..."
+}
+
+Do not return a tool request.
+
 """
+
+                        )
+
                 }
+
             )
+
+
+            # =================================================
+            # NEXT AGENT STEP
+            # =================================================
 
             continue
 
-        # --------------------------------------------------
-        # FINAL ANSWER
-        # --------------------------------------------------
 
-        elif decision["type"] == "final":
+        # =================================================
+        # FINAL DECISION
+        # =================================================
 
-            return {
-                "answer": decision["answer"]
-            }
+        if decision_type == "final":
 
-        else:
+            answer = (
 
-            raise ValueError(
-                f"Unknown agent response type: "
-                f"{decision['type']}"
+                decision.get(
+
+                    "answer",
+
+                    ""
+
+                )
+
             )
 
+
+            if not answer:
+
+                raise ValueError(
+
+                    "Agent returned "
+                    "empty answer."
+
+                )
+
+
+            return {
+
+                "answer":
+                    answer,
+
+                "sources":
+                    last_sources
+
+            }
+
+
+        # =================================================
+        # UNKNOWN DECISION
+        # =================================================
+
+        raise ValueError(
+
+            "Unknown agent response type: "
+
+            f"{decision_type}"
+
+        )
+
+
+    # =====================================================
+    # MAX STEPS
+    # =====================================================
+
     raise RuntimeError(
-        "Agent exceeded maximum number of steps."
+
+        "Agent exceeded maximum steps."
+
     )
